@@ -22,6 +22,8 @@ from h3_latent import (  # noqa: E402
     held_weight,
     latent_from_av,
     load_av,
+    overlap_plan,
+    strip_safetensors,
     save_av,
     scale_denoise_mask,
     step_ratio,
@@ -52,6 +54,19 @@ class GridTest(unittest.TestCase):
     def test_ramp(self):
         weights = [held_weight(i) for i in range(HELD_LATENTS)]
         self.assertEqual(weights, [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.0])
+        self.assertEqual([held_weight(i, 2) for i in range(2)], [0.25, 0.0])
+
+    def test_overlap_plans(self):
+        self.assertEqual(overlap_plan(5), {
+            "frames": 5, "held_frames": 5, "held_latents": 2, "free_frames": 0, "audio_steps": 8,
+        })
+        self.assertEqual(overlap_plan(22), {
+            "frames": 22, "held_frames": 22, "held_latents": 7, "free_frames": 0, "audio_steps": 37,
+        })
+        self.assertEqual(overlap_plan(39)["free_frames"], 17)
+        self.assertEqual(overlap_plan(56), {
+            "frames": 56, "held_frames": 22, "held_latents": 7, "free_frames": 34, "audio_steps": 93,
+        })
 
 
 class ExtendTest(unittest.TestCase):
@@ -86,6 +101,37 @@ class ExtendTest(unittest.TestCase):
         self.assertEqual(info["audio_src"], 170)
         self.assertTrue(torch.equal(video[:, :, :7], previous["samples"].unbind()[0][:, :, 30:37]))
         self.assertTrue(torch.equal(audio[..., :65], previous["samples"].unbind()[1][..., 170:235]))
+
+    def test_other_windows_on_192(self):
+        previous = _clip(192, 7)
+        new = _clip(192, 3)
+        prev_video = previous["samples"].unbind()[0]
+        prev_audio = previous["samples"].unbind()[1]
+        cases = {
+            5: {"src": 55, "held": 2, "audio_src": 312, "audio_steps": 8, "mask": [0.25, 0.0]},
+            22: {"src": 50, "held": 7, "audio_src": 283, "audio_steps": 37, "mask": [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.0]},
+            56: {"src": 40, "held": 7, "audio_src": 227, "audio_steps": 93, "mask": [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.0]},
+        }
+        for overlap, expect in cases.items():
+            video, audio, video_mask, _audio_mask, info = extend_latents(
+                new["samples"], previous["samples"], overlap=overlap
+            )
+            src, held = expect["src"], expect["held"]
+            self.assertEqual(info["src_latent"], src, overlap)
+            self.assertEqual(info["audio_src"], expect["audio_src"], overlap)
+            self.assertEqual(info["audio_steps"], expect["audio_steps"], overlap)
+            self.assertTrue(torch.equal(video[:, :, :held], prev_video[:, :, src:src + held]))
+            self.assertTrue(torch.equal(video[:, :, held:], new["samples"].unbind()[0][:, :, held:]))
+            for i, weight in enumerate(expect["mask"]):
+                self.assertTrue(torch.allclose(video_mask[:, :, i], torch.full_like(video_mask[:, :, i], weight)))
+            self.assertTrue(torch.equal(video_mask[:, :, held:], torch.ones_like(video_mask[:, :, held:])))
+            steps = expect["audio_steps"]
+            self.assertTrue(torch.equal(audio[..., :steps], prev_audio[..., expect["audio_src"]:expect["audio_src"] + steps]))
+
+    def test_window_longer_than_clip(self):
+        with self.assertRaises(ValueError) as caught:
+            extend_latents(_clip(39, 1)["samples"], _clip(39, 1)["samples"], overlap=56)
+        self.assertIn("at least 56", str(caught.exception))
 
     def test_width_mismatch(self):
         previous = _clip(192, 1, width=8)
@@ -128,6 +174,9 @@ class SaveLoadTest(unittest.TestCase):
             loaded_v, loaded_a = load_av(path)
         self.assertTrue(torch.equal(loaded_v, video))
         self.assertTrue(torch.equal(loaded_a, audio))
+        self.assertEqual(strip_safetensors("cherry_h3/clip_00001.safetensors"), "cherry_h3/clip_00001")
+        self.assertEqual(strip_safetensors("cherry_h3/clip_00001_.safetensors"), "cherry_h3/clip_00001_")
+        self.assertEqual(strip_safetensors("cherry_h3/Clip.SAFETENSORS"), "cherry_h3/Clip")
         latent = latent_from_av(loaded_v, loaded_a)
         self.assertTrue(latent["samples"].is_nested)
         self.assertNotIn("noise_mask", latent)
@@ -138,6 +187,9 @@ class TrimTest(unittest.TestCase):
         self.assertEqual(trim_span("first clip", 192), (0, 17))
         self.assertEqual(trim_span("middle", 192), (22, 17))
         self.assertEqual(trim_span("last clip", 192), (LOCK_FRAMES, 0))
+        self.assertEqual(trim_span("last clip", 192, 5), (5, 0))
+        self.assertEqual(trim_span("first clip", 192, 22), (0, 0))
+        self.assertEqual(trim_span("middle", 192, 56), (22, 34))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
-"""MiniMax H3 frame grid and the one extend join.
+"""MiniMax H3 frame grid and the extend join.
 
 A legal clip is 17n+5 pixel frames, which is 5n+2 video latents. The first
 latent of every 17-frame cycle stands for 1 pixel frame and the next four
-stand for 4 each. 39 frames is the shortest legal length that is also an
-exact 40 Hz audio length (a multiple of 3 frames at 24 fps).
+stand for 4 each. The overlap window is one of those legal lengths. 39 is
+the default because it is the shortest window with an exact 40 Hz audio
+length (a multiple of 3 frames at 24 fps).
 """
 
 import math
@@ -11,10 +12,15 @@ import math
 import torch
 
 FPS = 24
-OVERLAP_FRAMES = 39
-LOCK_FRAMES = 22
-FREE_FRAMES = 17
-HELD_LATENTS = 7
+OVERLAP_CHOICES = (5, 22, 39, 56)
+DEFAULT_OVERLAP = 39
+ANCHOR_FRAMES = 22
+ANCHOR_LATENTS = 7
+
+OVERLAP_FRAMES = DEFAULT_OVERLAP
+LOCK_FRAMES = ANCHOR_FRAMES
+FREE_FRAMES = OVERLAP_FRAMES - ANCHOR_FRAMES
+HELD_LATENTS = ANCHOR_LATENTS
 OVERLAP_AUDIO = 65
 
 VIDEO_KEY = "video"
@@ -51,6 +57,27 @@ def audio_steps(frames):
     return int(round(frames * 5 / 3))
 
 
+def overlap_plan(frames):
+    """Held anchor and free tail for one overlap window.
+
+    The window is a legal clip length. The anchor is 22 frames when the window
+    is that long, and the whole window when it is shorter. The rest is left
+    empty for the model. Audio covers the whole window and is rounded unless
+    the frame count is a multiple of 3.
+    """
+    frames = int(frames)
+    if frames not in OVERLAP_CHOICES:
+        raise ValueError(f"Overlap must be one of {OVERLAP_CHOICES}, got {frames}.")
+    held_frames = min(ANCHOR_FRAMES, frames)
+    return {
+        "frames": frames,
+        "held_frames": held_frames,
+        "held_latents": video_latents(held_frames),
+        "free_frames": frames - held_frames,
+        "audio_steps": audio_steps(frames),
+    }
+
+
 def held_weight(index, held=HELD_LATENTS):
     """Noise on one held latent. 1 at the oldest, 0 at the join. The last four step 0.75, 0.5, 0.25, 0."""
     return min(1.0, (held - 1 - index) / 4.0)
@@ -75,13 +102,15 @@ def _as_pair(samples, who):
     return video, audio
 
 
-def extend_latents(new_samples, previous_samples, who="Cherry Extend Latent"):
+def extend_latents(new_samples, previous_samples, who="Cherry Extend Latent", overlap=DEFAULT_OVERLAP):
     """Paste the previous tail onto the new latent and build the noise masks.
 
     Returns video, audio, video_mask, audio_mask, and a small info dict. The video
-    mask is the softness ramp on the 7 held latents and 1 everywhere else. The
-    audio mask is 0 for the whole 39-frame overlap.
+    mask is the softness ramp on the held latents and 1 everywhere else. The
+    audio mask is 0 for the whole overlap window.
     """
+    plan = overlap_plan(overlap)
+    held = plan["held_latents"]
     new_v, new_a = _as_pair(new_samples, who)
     prev_v, prev_a = _as_pair(previous_samples, who)
 
@@ -104,31 +133,31 @@ def extend_latents(new_samples, previous_samples, who="Cherry Extend Latent"):
 
     if not is_legal_frames(new_frames) or not is_legal_frames(prev_frames):
         raise ValueError(f"{who}: frame counts must be 17n+5, got new {new_frames} and previous {prev_frames}.")
-    if new_frames < OVERLAP_FRAMES or prev_frames < OVERLAP_FRAMES:
+    if new_frames < plan["frames"] or prev_frames < plan["frames"]:
         raise ValueError(
-            f"{who}: both clips must be at least {OVERLAP_FRAMES} frames, got new {new_frames} and previous {prev_frames}."
+            f"{who}: both clips must be at least {plan['frames']} frames, got new {new_frames} and previous {prev_frames}."
         )
 
-    before = prev_frames - OVERLAP_FRAMES
+    before = prev_frames - plan["frames"]
     src = 5 * (before // 17)
-    if src + HELD_LATENTS > prev_v.shape[2] or HELD_LATENTS > new_v.shape[2]:
+    if src + held > prev_v.shape[2] or held > new_v.shape[2]:
         raise ValueError(
-            f"{who}: not enough video latents to hold {LOCK_FRAMES} frames "
+            f"{who}: not enough video latents to hold {plan['held_frames']} frames "
             f"(previous {_shape(prev_v)}, new {_shape(new_v)})."
         )
 
     video = new_v.clone()
-    video[:, :, :HELD_LATENTS] = prev_v[:, :, src:src + HELD_LATENTS].to(device=video.device, dtype=video.dtype)
+    video[:, :, :held] = prev_v[:, :, src:src + held].to(device=video.device, dtype=video.dtype)
 
     video_mask = torch.ones_like(video)
-    for i in range(HELD_LATENTS):
-        video_mask[:, :, i] = held_weight(i)
+    for i in range(held):
+        video_mask[:, :, i] = held_weight(i, held)
 
-    a_dst = audio_steps(OVERLAP_FRAMES)
+    a_dst = plan["audio_steps"]
     a_src = audio_steps(before)
     if a_dst > new_a.shape[-1] or a_src + a_dst > prev_a.shape[-1]:
         raise ValueError(
-            f"{who}: audio is shorter than the {OVERLAP_FRAMES}-frame overlap "
+            f"{who}: audio is shorter than the {plan['frames']}-frame overlap "
             f"(previous {_shape(prev_a)}, new {_shape(new_a)}, need {a_dst} steps from index {a_src})."
         )
 
@@ -139,7 +168,10 @@ def extend_latents(new_samples, previous_samples, who="Cherry Extend Latent"):
 
     return video, audio, video_mask, audio_mask, {
         "src_latent": src,
-        "held": HELD_LATENTS,
+        "held": held,
+        "held_frames": plan["held_frames"],
+        "free_frames": plan["free_frames"],
+        "overlap": plan["frames"],
         "audio_steps": a_dst,
         "audio_src": a_src,
         "prev_frames": prev_frames,
@@ -167,27 +199,27 @@ def scale_held(video_mask, ratio, held=HELD_LATENTS):
     return out
 
 
-def scale_denoise_mask(mask, ratio, shapes=None):
+def scale_denoise_mask(mask, ratio, shapes=None, held=HELD_LATENTS):
     """Apply scale_held to the video stream of a nested or packed sampler mask."""
     if shapes is not None and len(shapes) > 1:
         import comfy.utils
         parts = [p.clone() for p in comfy.utils.unpack_latents(mask, shapes)]
-        _scale_parts(parts, ratio)
+        _scale_parts(parts, ratio, held)
         packed, _ = comfy.utils.pack_latents(parts)
         return packed
 
     if getattr(mask, "is_nested", False) and not torch.is_tensor(mask):
         from comfy.nested_tensor import NestedTensor
         parts = [p.clone() for p in mask.unbind()]
-        _scale_parts(parts, ratio)
+        _scale_parts(parts, ratio, held)
         return NestedTensor(tuple(parts))
 
-    return scale_held(mask, ratio)
+    return scale_held(mask, ratio, held)
 
 
-def _scale_parts(parts, ratio):
+def _scale_parts(parts, ratio, held):
     video = max(parts, key=lambda p: p.ndim)
-    scaled = scale_held(video, ratio)
+    scaled = scale_held(video, ratio, held)
     for i, part in enumerate(parts):
         if part is video:
             parts[i] = scaled
@@ -206,6 +238,14 @@ def save_av(path, video, audio):
     )
 
 
+def strip_safetensors(path):
+    """Selected save path with the .safetensors suffix removed."""
+    suffix = ".safetensors"
+    if isinstance(path, str) and path.lower().endswith(suffix):
+        return path[: -len(suffix)]
+    return path
+
+
 def load_av(path, who="Cherry Load H3 Latent"):
     import safetensors.torch
     try:
@@ -222,14 +262,17 @@ def latent_from_av(video, audio):
     return {"samples": NestedTensor((video, audio))}
 
 
-def trim_span(mode, total):
+def trim_span(mode, total, overlap=DEFAULT_OVERLAP):
     """Frames to drop off the front and the back. The latent is never trimmed."""
+    plan = overlap_plan(overlap)
+    lock = plan["held_frames"]
+    free = plan["free_frames"]
     if mode == "first clip":
-        head, tail = 0, FREE_FRAMES
+        head, tail = 0, free
     elif mode == "middle":
-        head, tail = LOCK_FRAMES, FREE_FRAMES
+        head, tail = lock, free
     elif mode == "last clip":
-        head, tail = LOCK_FRAMES, 0
+        head, tail = lock, 0
     else:
         raise ValueError(f"Cherry Trim Extend: mode must be first clip, middle, or last clip, got {mode!r}.")
     total = int(total)
@@ -242,8 +285,8 @@ def trim_span(mode, total):
     return head, tail
 
 
-def trim_media(images, audio, mode):
-    head, tail = trim_span(mode, images.shape[0])
+def trim_media(images, audio, mode, overlap=DEFAULT_OVERLAP):
+    head, tail = trim_span(mode, images.shape[0], overlap)
     end = images.shape[0] - tail
     out_images = images[head:end]
     if audio is None:

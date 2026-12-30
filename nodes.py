@@ -6,10 +6,8 @@ import folder_paths
 from comfy_api.latest import io
 
 from .h3_latent import (
-    FREE_FRAMES,
-    HELD_LATENTS,
-    LOCK_FRAMES,
-    OVERLAP_FRAMES,
+    DEFAULT_OVERLAP,
+    OVERLAP_CHOICES,
     _as_pair,
     extend_latents,
     latent_from_av,
@@ -17,8 +15,11 @@ from .h3_latent import (
     save_av,
     scale_denoise_mask,
     step_ratio,
+    strip_safetensors,
     trim_media,
 )
+
+OVERLAP_OPTIONS = [str(n) for n in OVERLAP_CHOICES]
 
 SAVE_NAME = "Cherry Save H3 Latent"
 LOAD_NAME = "Cherry Load H3 Latent"
@@ -68,7 +69,7 @@ def _shapes_of(model):
     return None
 
 
-def _with_step_scale(model):
+def _with_step_scale(model, held):
     """Each sampling step multiplies the held video mask by next_sigma / current_sigma."""
     patched = model.clone()
     previous = patched.model_options.get("denoise_mask_function")
@@ -80,7 +81,7 @@ def _with_step_scale(model):
         if sigmas is None:
             return mask
         ratio = step_ratio(sigma, sigmas)
-        return scale_denoise_mask(mask, ratio, _shapes_of(extra_options.get("model")))
+        return scale_denoise_mask(mask, ratio, _shapes_of(extra_options.get("model")), held)
 
     patched.model_options["denoise_mask_function"] = fn
     return patched
@@ -130,17 +131,24 @@ class CherryLoadH3Latent(io.ComfyNode):
             inputs=[
                 io.Combo.Input("latent", options=files, tooltip="Files in the output folder under cherry_h3/."),
             ],
-            outputs=[io.Latent.Output(tooltip="Video+audio latent, with no noise mask.")],
+            outputs=[
+                io.Latent.Output(tooltip="Video+audio latent, with no noise mask."),
+                io.String.Output(
+                    "filename",
+                    tooltip="The selected path with .safetensors removed. cherry_h3/clip_00001.safetensors becomes cherry_h3/clip_00001.",
+                ),
+            ],
         )
 
     @classmethod
     def execute(cls, latent) -> io.NodeOutput:
         if latent == NONE_SAVED:
             raise ValueError(f"{LOAD_NAME}: nothing saved yet. Run Cherry Save H3 Latent, then refresh this list.")
+        name = strip_safetensors(latent)
         video, audio = load_av(_resolve_output(latent, LOAD_NAME), LOAD_NAME)
         video, audio = _as_pair(latent_from_av(video, audio)["samples"], LOAD_NAME)
         print(f"[{LOAD_NAME}] {latent}  video {tuple(video.shape)}  audio {tuple(audio.shape)}")
-        return io.NodeOutput(latent_from_av(video, audio))
+        return io.NodeOutput(latent_from_av(video, audio), name)
 
 
 class CherryExtendLatent(io.ComfyNode):
@@ -151,8 +159,8 @@ class CherryExtendLatent(io.ComfyNode):
             display_name=EXTEND_NAME,
             category="cherry/h3",
             description=(
-                f"Continue a saved H3 clip. Locks the first {LOCK_FRAMES} frames of a {OVERLAP_FRAMES}-frame tail "
-                f"onto the new latent, leaves the next {FREE_FRAMES} free, and holds the overlap audio. "
+                "Continue a saved H3 clip. The overlap window lines up with the start of the new latent. "
+                "22 frames of that window are copied when the window is that long, and the rest is left for the model. "
                 "Put this between MiniMax H3 Reference to Video and the sampler. The prompt stays on the conditioning wire."
             ),
             search_aliases=["extend h3", "cherry extend", "seamless"],
@@ -160,6 +168,18 @@ class CherryExtendLatent(io.ComfyNode):
                 io.Model.Input("model", tooltip="Passed through with the per-step context-noise scale."),
                 io.Latent.Input("new_latent", tooltip="The empty latent from MiniMax H3 Reference to Video."),
                 io.Latent.Input("previous_latent", tooltip="The loaded latent from the previous clip."),
+                io.Combo.Input(
+                    "overlap",
+                    options=OVERLAP_OPTIONS,
+                    default=str(DEFAULT_OVERLAP),
+                    tooltip=(
+                        "Frames of the previous tail that line up with the start of the new clip. "
+                        "5 and 22 copy that whole tail and round the audio. "
+                        "39 copies 22 and leaves 17 for the model, audio exact. "
+                        "56 copies 22 and leaves 34 for the model, audio rounded. "
+                        "Set Cherry Trim Extend to the same value."
+                    ),
+                ),
             ],
             outputs=[
                 io.Model.Output(),
@@ -168,19 +188,19 @@ class CherryExtendLatent(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, new_latent, previous_latent) -> io.NodeOutput:
+    def execute(cls, model, new_latent, previous_latent, overlap) -> io.NodeOutput:
         video, audio, video_mask, audio_mask, info = extend_latents(
-            new_latent["samples"], previous_latent["samples"], EXTEND_NAME
+            new_latent["samples"], previous_latent["samples"], EXTEND_NAME, int(overlap)
         )
         out = {k: v for k, v in new_latent.items() if k not in ("samples", "noise_mask")}
         out["samples"] = latent_from_av(video, audio)["samples"]
         out["noise_mask"] = latent_from_av(video_mask, audio_mask)["samples"]
         print(
-            f"[{EXTEND_NAME}] held latents 0..{HELD_LATENTS - 1} "
-            f"<- previous latents {info['src_latent']}..{info['src_latent'] + HELD_LATENTS - 1} "
-            f"({LOCK_FRAMES} frames locked, {FREE_FRAMES} free, audio {info['audio_steps']} steps)"
+            f"[{EXTEND_NAME}] overlap {info['overlap']}: held latents 0..{info['held'] - 1} "
+            f"<- previous latents {info['src_latent']}..{info['src_latent'] + info['held'] - 1} "
+            f"({info['held_frames']} frames copied, {info['free_frames']} free, audio {info['audio_steps']} steps)"
         )
-        return io.NodeOutput(_with_step_scale(model), out)
+        return io.NodeOutput(_with_step_scale(model, info["held"]), out)
 
 
 class CherryTrimExtend(io.ComfyNode):
@@ -191,8 +211,9 @@ class CherryTrimExtend(io.ComfyNode):
             display_name=TRIM_NAME,
             category="cherry/h3",
             description=(
-                f"Cut the duplicated overlap after decode. First clip drops the last {FREE_FRAMES} frames, "
-                f"last clip drops the first {LOCK_FRAMES}, middle drops both. Do not trim the saved latent."
+                "Cut the duplicated overlap after decode. Set overlap to the same value as Cherry Extend Latent. "
+                "First clip drops the empty tail, last clip drops the copied start, middle drops both. "
+                "Do not trim the saved latent."
             ),
             search_aliases=["trim h3", "cherry trim"],
             inputs=[
@@ -203,6 +224,17 @@ class CherryTrimExtend(io.ComfyNode):
                     default="last clip",
                     tooltip="first clip: drop the end. last clip: drop the copied start. middle: drop both.",
                 ),
+                io.Combo.Input(
+                    "overlap",
+                    options=OVERLAP_OPTIONS,
+                    default=str(DEFAULT_OVERLAP),
+                    tooltip=(
+                        "Same value as Cherry Extend Latent. "
+                        "5 cuts 5 off the front. 22 cuts 22 off the front. "
+                        "39 cuts 22 off the front and 17 off the end. "
+                        "56 cuts 22 off the front and 34 off the end."
+                    ),
+                ),
                 io.Audio.Input("audio", optional=True),
             ],
             outputs=[
@@ -212,7 +244,7 @@ class CherryTrimExtend(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, images, mode, audio=None) -> io.NodeOutput:
-        out_images, out_audio, head, tail = trim_media(images, audio, mode)
+    def execute(cls, images, mode, overlap, audio=None) -> io.NodeOutput:
+        out_images, out_audio, head, tail = trim_media(images, audio, mode, int(overlap))
         print(f"[{TRIM_NAME}] {mode}: cut {head} off the front and {tail} off the end, kept {out_images.shape[0]} frames")
         return io.NodeOutput(out_images, out_audio)
